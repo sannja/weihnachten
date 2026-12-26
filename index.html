@@ -1,0 +1,419 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Confetti, Snowfall } from "@/components/FestiveLayers";
+import StationView from "@/components/Stations";
+import TreePanel from "@/components/TreePanel";
+import {
+  AUTO_TASK_IDS,
+  TASKS,
+  answerKey,
+  checkKey,
+  getGapItems,
+  getTaskProgress,
+  isGapItemFilled,
+  isItemCorrect,
+} from "@/data/exercises";
+import type { AnswerMap, CheckMap, TeacherMap } from "@/data/exercises";
+import type { StationApi } from "@/types";
+import { cn } from "@/utils/cn";
+
+const STORAGE_KEY = "weihnachtszauber:v1";
+const FIRST_STATION = 1;
+const LAST_STATION = 12;
+const CELEBRATION_MS = 9000;
+
+type SavedState = {
+  current: number;
+  answers: AnswerMap;
+  checked: CheckMap;
+  teacher: TeacherMap;
+};
+
+const clampStation = (value: unknown): number => {
+  const numeric =
+    typeof value === "number" && Number.isFinite(value) ? Math.round(value) : FIRST_STATION;
+  return Math.min(LAST_STATION, Math.max(FIRST_STATION, numeric));
+};
+
+const createInitialState = (): SavedState => ({
+  current: FIRST_STATION,
+  answers: {},
+  checked: {},
+  teacher: {},
+});
+
+const loadState = (): SavedState => {
+  if (typeof window === "undefined") return createInitialState();
+
+  try {
+    const raw = window.localStorage.getItem(STORAGE_KEY);
+    if (!raw) return createInitialState();
+
+    const parsed = JSON.parse(raw) as Partial<SavedState>;
+    const answers = parsed.answers && typeof parsed.answers === "object" ? parsed.answers : {};
+    const checked = parsed.checked && typeof parsed.checked === "object" ? parsed.checked : {};
+    const teacher = parsed.teacher && typeof parsed.teacher === "object" ? parsed.teacher : {};
+
+    return {
+      current: clampStation(parsed.current),
+      answers,
+      checked,
+      teacher,
+    };
+  } catch {
+    return createInitialState();
+  }
+};
+
+export default function App() {
+  const [state, setState] = useState<SavedState>(loadState);
+  const [showConfetti, setShowConfetti] = useState(false);
+  const navRef = useRef<HTMLElement | null>(null);
+
+  /* --------------- Aktive Registerkarte sichtbar halten ----------- */
+
+  useEffect(() => {
+    const nav = navRef.current;
+    if (!nav || nav.scrollWidth <= nav.clientWidth + 1) return;
+
+    const active = nav.querySelector<HTMLElement>('[aria-current="step"]');
+    if (!active) return;
+
+    const navRect = nav.getBoundingClientRect();
+    const activeRect = active.getBoundingClientRect();
+    const delta =
+      activeRect.left - navRect.left - (navRect.width - activeRect.width) / 2;
+
+    nav.scrollBy({ left: delta, behavior: "smooth" });
+  }, [state.current]);
+
+  /* ----------------------- Speichern im Browser ------------------- */
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // Privater Modus oder voller Speicher: Die App funktioniert trotzdem.
+    }
+  }, [state]);
+
+  /* --------------------------- Navigation ------------------------- */
+
+  const goToStation = useCallback((station: number) => {
+    const target = clampStation(station);
+    setState((previous) =>
+      previous.current === target ? previous : { ...previous, current: target },
+    );
+
+    window.requestAnimationFrame(() => {
+      const anchor = document.getElementById("station-anchor");
+      if (!anchor) return;
+      const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      anchor.scrollIntoView({
+        behavior: reduceMotion ? "auto" : "smooth",
+        block: "start",
+      });
+    });
+  }, []);
+
+  /* ------------------------ Antworten & Checks -------------------- */
+
+  const handleTypeAnswer = useCallback(
+    (taskId: number, itemId: string, gapIndex: number, value: string) => {
+      setState((previous) => {
+        const answers: AnswerMap = {
+          ...previous.answers,
+          [answerKey(taskId, itemId, gapIndex)]: value,
+        };
+        const checked: CheckMap = { ...previous.checked };
+        const itemCheckKey = checkKey(taskId, itemId);
+
+        // Eine falsche Markierung verschwindet, sobald die Antwort geändert wird.
+        if (checked[itemCheckKey] && !isItemCorrect(taskId, itemId, answers)) {
+          delete checked[itemCheckKey];
+        }
+
+        return { ...previous, answers, checked };
+      });
+    },
+    [],
+  );
+
+  const handlePickAnswer = useCallback(
+    (taskId: number, itemId: string, value: string) => {
+      setState((previous) => {
+        const answers: AnswerMap = {
+          ...previous.answers,
+          [answerKey(taskId, itemId)]: value,
+        };
+        const checked: CheckMap = { ...previous.checked };
+        const itemCheckKey = checkKey(taskId, itemId);
+
+        if (value === "") {
+          delete checked[itemCheckKey];
+        } else {
+          checked[itemCheckKey] = true;
+        }
+
+        return { ...previous, answers, checked };
+      });
+    },
+    [],
+  );
+
+  const handleCheckItem = useCallback((taskId: number, itemId: string) => {
+    setState((previous) => ({
+      ...previous,
+      checked: {
+        ...previous.checked,
+        [checkKey(taskId, itemId)]: true,
+      },
+    }));
+  }, []);
+
+  const handleCheckAll = useCallback((taskId: number) => {
+    setState((previous) => {
+      const checked: CheckMap = { ...previous.checked };
+
+      for (const item of getGapItems(taskId)) {
+        if (isGapItemFilled(taskId, item, previous.answers)) {
+          checked[checkKey(taskId, item.id)] = true;
+        }
+      }
+
+      return { ...previous, checked };
+    });
+  }, []);
+
+  const handleReset = useCallback(
+    (taskId: number) => {
+      const prefix = `${taskId}.`;
+
+      setState((previous) => {
+        const answers: AnswerMap = {};
+        for (const [key, value] of Object.entries(previous.answers)) {
+          if (!key.startsWith(prefix)) answers[key] = value;
+        }
+
+        const checked: CheckMap = {};
+        for (const [key, value] of Object.entries(previous.checked)) {
+          if (!key.startsWith(prefix)) checked[key] = value;
+        }
+
+        const teacher: TeacherMap = {};
+        for (const [key, value] of Object.entries(previous.teacher)) {
+          if (Number(key) !== taskId) teacher[Number(key)] = value;
+        }
+
+        return { ...previous, answers, checked, teacher };
+      });
+    },
+    [],
+  );
+
+  const handleToggleTeacher = useCallback((taskId: number) => {
+    setState((previous) => {
+      const teacher: TeacherMap = { ...previous.teacher };
+      if (teacher[taskId]) {
+        delete teacher[taskId];
+      } else {
+        teacher[taskId] = true;
+      }
+      return { ...previous, teacher };
+    });
+  }, []);
+
+  /* ----------------------- Fortschritt & Baum --------------------- */
+
+  const autoSolved = useMemo(() => {
+    const result: Record<number, boolean> = {};
+    for (const taskId of AUTO_TASK_IDS) {
+      result[taskId] = getTaskProgress(taskId, state.answers, state.checked).complete;
+    }
+    return result;
+  }, [state.answers, state.checked]);
+
+  const lit = useMemo(() => {
+    const result: Record<number, boolean> = {};
+
+    for (let station = FIRST_STATION; station <= LAST_STATION; station += 1) {
+      if (station <= 6) {
+        result[station] = Boolean(autoSolved[station]);
+      } else if (station <= 10) {
+        result[station] = Boolean(state.teacher[station]);
+      } else if (station === 11) {
+        result[station] = Boolean(autoSolved[11]) || Boolean(state.teacher[11]);
+      } else {
+        result[station] = Boolean(state.teacher[12]);
+      }
+    }
+
+    return result;
+  }, [autoSolved, state.teacher]);
+
+  const completedCount = Object.values(lit).filter(Boolean).length;
+  const allDone = completedCount === LAST_STATION;
+
+  /* -------------------------- Konfetti ---------------------------- */
+
+  const previousAllDone = useRef(allDone);
+
+  useEffect(() => {
+    if (allDone) {
+      if (!previousAllDone.current) {
+        setShowConfetti(true);
+        previousAllDone.current = true;
+        const timer = window.setTimeout(() => setShowConfetti(false), CELEBRATION_MS);
+        return () => window.clearTimeout(timer);
+      }
+      previousAllDone.current = true;
+      return;
+    }
+
+    previousAllDone.current = false;
+    setShowConfetti(false);
+  }, [allDone]);
+
+  /* ---------------------------- API ------------------------------- */
+
+  const stationApi: StationApi = {
+    answers: state.answers,
+    checked: state.checked,
+    teacher: state.teacher,
+    goToStation,
+    onTypeAnswer: handleTypeAnswer,
+    onPickAnswer: handlePickAnswer,
+    onCheckItem: handleCheckItem,
+    onCheckAll: handleCheckAll,
+    onReset: handleReset,
+    onToggleTeacher: handleToggleTeacher,
+  };
+
+  /* ---------------------------- Render ---------------------------- */
+
+  return (
+    <>
+      <Snowfall />
+      {showConfetti && <Confetti />}
+
+      <div className="app-shell">
+        <header className="relative mx-auto max-w-[1400px] px-4 pb-5 pt-7 sm:px-6 md:pt-10 lg:px-8">
+          <div className="flex flex-col items-center text-center">
+            <h1 className="mt-1 max-w-full break-words font-display text-[2.35rem] font-bold leading-[0.98] text-[#fff3dc] drop-shadow-[0_10px_24px_rgba(0,0,0,0.35)] min-[430px]:text-[2.9rem] sm:text-[4.4rem] lg:text-[5.2rem]">
+              Weihnachts<span className="italic text-gold-300">zauber</span>
+            </h1>
+            <p className="mt-3 max-w-2xl font-display text-[1.25rem] italic leading-snug text-[#ffd9c9] sm:text-[1.55rem]">
+              … und ein neues Jahr voller deutscher Sätze
+            </p>
+          </div>
+        </header>
+
+        <div className="mx-auto grid max-w-[1400px] gap-6 px-4 pb-12 sm:px-6 lg:grid-cols-[minmax(0,1fr)_360px] lg:gap-8 lg:px-8 xl:grid-cols-[minmax(0,1fr)_390px]">
+          <aside className="min-w-0 lg:order-2 lg:sticky lg:top-4 lg:self-start">
+            <TreePanel
+              lit={lit}
+              activeStation={state.current}
+              allDone={allDone}
+              onSelectStation={goToStation}
+            />
+          </aside>
+
+          <main className="min-w-0 lg:order-1">
+            <div id="station-anchor" className="scroll-mt-24" aria-hidden="true" />
+
+            <nav
+              ref={navRef}
+              aria-label="Stationen"
+              className="no-scrollbar -mx-4 mb-3 overflow-x-auto px-4 pb-2 sm:-mx-6 sm:px-6 lg:mx-0 lg:px-0"
+            >
+              <div className="flex min-w-max items-stretch gap-2 lg:grid lg:min-w-0 lg:grid-cols-4 xl:grid-cols-6">
+                {TASKS.map((meta) => {
+                  const isActive = meta.id === state.current;
+                  const isDone = Boolean(lit[meta.id]);
+
+                  return (
+                    <button
+                      key={meta.id}
+                      type="button"
+                      onClick={() => goToStation(meta.id)}
+                      aria-current={isActive ? "step" : undefined}
+                      title={`Station ${meta.id}: ${meta.title}`}
+                      className={cn(
+                        "flex shrink-0 items-center gap-2.5 rounded-2xl border px-3 py-2 text-left transition duration-200 lg:min-w-0 lg:flex-col lg:justify-center lg:gap-1.5 lg:px-1.5 lg:py-2.5 lg:text-center",
+                        isActive
+                          ? "border-gold-300/80 bg-cream-50 text-wine-900 shadow-[0_14px_30px_-16px_rgba(0,0,0,0.9)]"
+                          : "border-gold-300/20 bg-white/10 text-cream-50/85 hover:border-gold-300/45 hover:bg-white/15",
+                      )}
+                    >
+                      <span
+                        className={cn(
+                          "flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[12px] font-extrabold transition",
+                          isActive
+                            ? "bg-wine-700 text-gold-200"
+                            : isDone
+                              ? "bg-gold-300 text-wine-900"
+                              : "bg-white/10 text-cream-100/80 ring-1 ring-inset ring-gold-300/25",
+                        )}
+                      >
+                        {meta.id}
+                      </span>
+
+                      <span
+                        lang="de"
+                        className="hidden min-w-0 max-w-full text-center text-[11px] font-extrabold leading-[1.15] lg:block 2xl:text-[12px]"
+                      >
+                        {meta.navLabel}
+                      </span>
+
+                      <span className="sr-only lg:hidden">
+                        {meta.navLabel}
+                        {isDone ? " — geschafft" : ""}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </nav>
+
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-x-3 gap-y-2 text-cream-100/75">
+              <p className="text-xs font-semibold">
+                Station{" "}
+                <span className="text-gold-300">
+                  {String(state.current).padStart(2, "0")}
+                </span>{" "}
+                von {TASKS.length}
+              </p>
+              <div className="flex items-center gap-2 text-xs font-semibold">
+                <span className="text-cream-100/60">Geschaffte Stationen:</span>
+                <span className="rounded-full border border-gold-300/30 bg-white/10 px-2.5 py-1 font-extrabold text-gold-200">
+                  {completedCount} / {TASKS.length}
+                </span>
+              </div>
+            </div>
+
+            {allDone && (
+              <div className="mb-4 rounded-2xl border border-gold-300/45 bg-[linear-gradient(135deg,rgba(255,216,143,0.2),rgba(255,244,226,0.07))] px-4 py-3.5 text-cream-50 sm:px-5">
+                <p className="font-display text-xl font-bold leading-snug text-gold-200">
+                  Frohe Weihnachten &amp; ein glückliches neues Jahr!
+                </p>
+                <p className="mt-1 text-sm leading-relaxed text-cream-100/80">
+                  Alle 12 Stationen sind geschafft – der Baum leuchtet in vollem Glanz! Du
+                  kannst die Stationen in beliebiger Reihenfolge wiederholen.
+                </p>
+              </div>
+            )}
+
+            <StationView key={state.current} station={state.current} api={stationApi} />
+          </main>
+        </div>
+
+        <footer className="relative mx-auto max-w-[1400px] px-4 pb-8 text-center text-[11px] leading-relaxed text-cream-100/45 sm:px-6 lg:px-8">
+          <p>Weihnachts- &amp; Neujahrszauber · 12 Stationen</p>
+          <p className="mt-1">
+            Dein Fortschritt wird automatisch in diesem Browser gespeichert. Schöne Feiertage
+            und einen guten Rutsch!
+          </p>
+        </footer>
+      </div>
+    </>
+  );
+}
